@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -25,10 +26,19 @@ func main() {
 		port = "8080"
 	}
 
+	// Default to session auth: lab endpoints require a signed-in user.
 	authMode := os.Getenv("AUTH_MODE")
 	if authMode == "" {
-		authMode = "dev-bypass"
+		authMode = "session"
 	}
+	authSecret := os.Getenv("AUTH_SECRET")
+	if authMode != "dev-bypass" && authSecret == "" {
+		logger.Error("AUTH_SECRET is required when AUTH_MODE is not dev-bypass")
+		os.Exit(1)
+	}
+
+	maxActiveLabs := envInt("MAX_ACTIVE_LABS", 2)
+	maxActiveLabsPerUser := envInt("MAX_ACTIVE_LABS_PER_USER", 1)
 
 	sessionNS := os.Getenv("SESSION_NAMESPACE")
 	if sessionNS == "" {
@@ -47,15 +57,18 @@ func main() {
 
 	srv := &http.Server{
 		Addr: ":" + port,
-		Handler: httpapi.NewMux(logger, auth.Config{Mode: authMode}, httpapi.Options{
-			Store:          store,
-			WebUpstreamURL: webUpstream,
+		Handler: httpapi.NewMux(logger, auth.Config{Mode: authMode, Secret: authSecret}, httpapi.Options{
+			Store:                store,
+			WebUpstreamURL:       webUpstream,
+			MaxActiveLabs:        maxActiveLabs,
+			MaxActiveLabsPerUser: maxActiveLabsPerUser,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
-		logger.Info("starting glab-api", "addr", srv.Addr, "authMode", authMode, "webUpstream", webUpstream)
+		logger.Info("starting glab-api", "addr", srv.Addr, "authMode", authMode, "webUpstream", webUpstream,
+			"maxActiveLabs", maxActiveLabs, "maxActiveLabsPerUser", maxActiveLabsPerUser)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server error", "err", err)
 			os.Exit(1)
@@ -72,4 +85,16 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		logger.Error("graceful shutdown failed", "err", err)
 	}
+}
+
+func envInt(name string, def int) int {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return def
+	}
+	return n
 }

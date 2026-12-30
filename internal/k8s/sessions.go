@@ -68,6 +68,8 @@ type CheckResult struct {
 type SessionStore interface {
 	Create(ctx context.Context, user, scenarioID string) (*Session, error)
 	Get(ctx context.Context, id string) (*Session, error)
+	// List returns all LabSessions that still exist (including ones being deleted).
+	List(ctx context.Context) ([]Session, error)
 	Delete(ctx context.Context, id string) error
 	TouchActivity(ctx context.Context, id string) error
 	CheckScenario(ctx context.Context, id string) (*CheckResult, error)
@@ -148,6 +150,18 @@ func (s *ClusterStore) Get(ctx context.Context, id string) (*Session, error) {
 		return nil, err
 	}
 	return unstructuredToSession(obj), nil
+}
+
+func (s *ClusterStore) List(ctx context.Context) ([]Session, error) {
+	list, err := s.dynamic.Resource(labSessionGVR).Namespace(s.namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Session, 0, len(list.Items))
+	for i := range list.Items {
+		out = append(out, *unstructuredToSession(&list.Items[i]))
+	}
+	return out, nil
 }
 
 func (s *ClusterStore) Delete(ctx context.Context, id string) error {

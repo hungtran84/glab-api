@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -24,7 +25,7 @@ type fakeStore struct {
 
 func (f *fakeStore) Create(_ context.Context, user, scenarioID string) (*k8s.Session, error) {
 	s := &k8s.Session{
-		SessionID:  "lab-abc12345",
+		SessionID:  fmt.Sprintf("lab-%08d", idCounter.Add(1)),
 		ScenarioID: scenarioID,
 		User:       user,
 		Status:     "Provisioning",
@@ -50,6 +51,14 @@ func (f *fakeStore) Delete(_ context.Context, id string) error {
 	}
 	delete(f.sessions, id)
 	return nil
+}
+
+func (f *fakeStore) List(_ context.Context) ([]k8s.Session, error) {
+	out := make([]k8s.Session, 0, len(f.sessions))
+	for _, s := range f.sessions {
+		out = append(out, *s)
+	}
+	return out, nil
 }
 
 func (f *fakeStore) TouchActivity(_ context.Context, _ string) error { return nil }

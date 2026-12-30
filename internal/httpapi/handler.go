@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -8,6 +9,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"sigs.k8s.io/yaml"
@@ -37,7 +39,14 @@ type CreateLabRequest struct {
 type Options struct {
 	Store          k8s.SessionStore
 	WebUpstreamURL string
+	// MaxActiveLabs caps the total number of non-terminated LabSessions (0 = unlimited).
+	MaxActiveLabs int
+	// MaxActiveLabsPerUser caps active LabSessions per signed-in user (0 = unlimited).
+	MaxActiveLabsPerUser int
 }
+
+// CapacityFullMessage is shown by the web UI when the demo capacity is reached.
+const CapacityFullMessage = "Hết chỗ, thử lại sau"
 
 func loadScenarios() []Scenario {
 	raw, err := scenarios.FS.ReadFile("k8s-crashloop-debug/scenario.yaml")
@@ -85,11 +94,11 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 		})
 	})
 
-	mux.HandleFunc("GET /api/v1/labs", func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("GET /api/v1/labs", authMW(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"scenarios": catalog,
 		})
-	})
+	})))
 
 	createHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req CreateLabRequest
@@ -108,9 +117,32 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 			return
 		}
 
-		sub, _ := auth.SubjectFromContext(r.Context())
-		if sub == "" {
-			sub = "dev-user"
+		sub, ok := auth.SubjectFromContext(r.Context())
+		if !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized", "message": "sign-in required"})
+			return
+		}
+
+		if opt.Store != nil {
+			// Serialize admission so concurrent requests cannot exceed the caps.
+			admissionMu.Lock()
+			defer admissionMu.Unlock()
+			full, reason, err := capacityReached(r.Context(), opt, sub)
+			if err != nil {
+				logger.Error("list lab sessions failed", "err", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "list_failed", "message": "could not check lab capacity"})
+				return
+			}
+			if full {
+				logger.Info("lab admission rejected: capacity", "user", sub, "reason", reason)
+				w.Header().Set("Retry-After", "60")
+				writeJSON(w, http.StatusTooManyRequests, map[string]string{
+					"error":   "capacity_full",
+					"reason":  reason,
+					"message": CapacityFullMessage,
+				})
+				return
+			}
 		}
 
 		if opt.Store == nil {
@@ -154,6 +186,10 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "get_failed", "message": err.Error()})
 			return
 		}
+		if !ownsSession(r, sess) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
+			return
+		}
 		writeJSON(w, http.StatusOK, sess)
 	})
 
@@ -161,6 +197,10 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 		id := r.PathValue("id")
 		if opt.Store == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "store unavailable"})
+			return
+		}
+		if existing, err := opt.Store.Get(r.Context(), id); err != nil || !ownsSession(r, existing) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
 			return
 		}
 		if err := opt.Store.Delete(r.Context(), id); err != nil {
@@ -182,6 +222,10 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 		id := r.PathValue("id")
 		if opt.Store == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "store unavailable"})
+			return
+		}
+		if existing, err := opt.Store.Get(r.Context(), id); err != nil || !ownsSession(r, existing) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
 			return
 		}
 		res, err := opt.Store.CheckScenario(r.Context(), id)
@@ -253,4 +297,44 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+var admissionMu sync.Mutex
+
+// capacityReached counts existing LabSessions (a deleted session disappears, and a
+// session being deleted still holds resources until it is gone, so both count as
+// long as the object exists).
+func capacityReached(ctx context.Context, opt Options, user string) (bool, string, error) {
+	if opt.MaxActiveLabs <= 0 && opt.MaxActiveLabsPerUser <= 0 {
+		return false, "", nil
+	}
+	sessions, err := opt.Store.List(ctx)
+	if err != nil {
+		return false, "", err
+	}
+	if opt.MaxActiveLabs > 0 && len(sessions) >= opt.MaxActiveLabs {
+		return true, "max_active_labs", nil
+	}
+	if opt.MaxActiveLabsPerUser > 0 {
+		mine := 0
+		for _, s := range sessions {
+			if strings.EqualFold(s.User, user) {
+				mine++
+			}
+		}
+		if mine >= opt.MaxActiveLabsPerUser {
+			return true, "max_active_labs_per_user", nil
+		}
+	}
+	return false, "", nil
+}
+
+// ownsSession reports whether the authenticated user owns the session.
+// In dev-bypass mode the subject is dev-user, matching sessions created in that mode.
+func ownsSession(r *http.Request, sess *k8s.Session) bool {
+	sub, ok := auth.SubjectFromContext(r.Context())
+	if !ok || sess == nil {
+		return false
+	}
+	return strings.EqualFold(sess.User, sub)
 }

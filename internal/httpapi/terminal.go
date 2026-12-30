@@ -117,6 +117,10 @@ func handleTerminalWS(logger *slog.Logger, store k8s.SessionStore) http.HandlerF
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error", "message": err.Error()})
 			return
 		}
+		if !ownsSession(r, sess) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
+			return
+		}
 		if sess.Status != "Ready" || sess.Namespace == "" {
 			writeJSON(w, http.StatusConflict, map[string]string{
 				"error":   "not_ready",
