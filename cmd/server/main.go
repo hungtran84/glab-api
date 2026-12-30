@@ -12,6 +12,7 @@ import (
 
 	"github.com/hungtran84/glab-api/internal/auth"
 	"github.com/hungtran84/glab-api/internal/httpapi"
+	"github.com/hungtran84/glab-api/internal/k8s"
 )
 
 func main() {
@@ -26,17 +27,35 @@ func main() {
 
 	authMode := os.Getenv("AUTH_MODE")
 	if authMode == "" {
-		authMode = "oidc-stub"
+		authMode = "dev-bypass"
+	}
+
+	sessionNS := os.Getenv("SESSION_NAMESPACE")
+	if sessionNS == "" {
+		sessionNS = "glab-platform"
+	}
+
+	webUpstream := os.Getenv("WEB_UPSTREAM_URL")
+
+	var store k8s.SessionStore
+	if cs, err := k8s.NewInClusterStore(sessionNS); err != nil {
+		logger.Warn("in-cluster k8s config unavailable, running in stub mode", "err", err)
+	} else {
+		store = cs
+		logger.Info("connected to in-cluster Kubernetes API", "sessionNamespace", sessionNS)
 	}
 
 	srv := &http.Server{
-		Addr:              ":" + port,
-		Handler:           httpapi.NewMux(logger, auth.Config{Mode: authMode}),
-		ReadHeaderTimeout: 5 * time.Second,
+		Addr: ":" + port,
+		Handler: httpapi.NewMux(logger, auth.Config{Mode: authMode}, httpapi.Options{
+			Store:          store,
+			WebUpstreamURL: webUpstream,
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
-		logger.Info("starting glab-api", "addr", srv.Addr, "authMode", authMode)
+		logger.Info("starting glab-api", "addr", srv.Addr, "authMode", authMode, "webUpstream", webUpstream)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server error", "err", err)
 			os.Exit(1)
