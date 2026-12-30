@@ -196,18 +196,18 @@ func (s *ClusterStore) CheckScenario(ctx context.Context, id string) (*CheckResu
 
 	sec, err := s.clientset.CoreV1().Secrets(sess.Namespace).Get(ctx, "vc-vcluster", metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("read vcluster kubeconfig secret: %w", err)
+		return nil, fmt.Errorf("read cluster credentials: %w", err)
 	}
 	vcCfg, err := clientcmd.RESTConfigFromKubeConfig(sec.Data["config"])
 	if err != nil {
-		return nil, fmt.Errorf("parse vcluster kubeconfig: %w", err)
+		return nil, fmt.Errorf("parse cluster credentials: %w", err)
 	}
 	vcClient, err := kubernetes.NewForConfig(vcCfg)
 	if err != nil {
-		return nil, fmt.Errorf("build vcluster client: %w", err)
+		return nil, fmt.Errorf("build cluster client: %w", err)
 	}
 
-	return verifyCrashLoopDebug(ctx, vcClient, sess)
+	return verifyScenario(ctx, vcClient, sess)
 }
 
 func verifyCrashLoopDebug(ctx context.Context, vcClient *kubernetes.Clientset, sess *Session) (*CheckResult, error) {

@@ -21,13 +21,16 @@ import (
 
 // Scenario describes a lab exercise available in the catalog.
 type Scenario struct {
-	ID           string `json:"id" yaml:"id"`
-	Title        string `json:"title" yaml:"title"`
-	Difficulty   string `json:"difficulty" yaml:"difficulty"`
-	TTLSeconds   int    `json:"ttlSeconds" yaml:"ttlSeconds"`
-	Runtime      string `json:"runtime" yaml:"runtime"`
-	Description  string `json:"description,omitempty" yaml:"description"`
-	Instructions string `json:"instructions,omitempty" yaml:"-"`
+	ID               string `json:"id" yaml:"id"`
+	Title            string `json:"title" yaml:"title"`
+	Exam             string `json:"exam" yaml:"exam"`
+	Domain           string `json:"domain" yaml:"domain"`
+	Difficulty       string `json:"difficulty" yaml:"difficulty"`
+	EstimatedMinutes int    `json:"estimatedMinutes" yaml:"estimatedMinutes"`
+	Nodes            int    `json:"nodes" yaml:"nodes"`
+	TTLSeconds       int    `json:"ttlSeconds" yaml:"ttlSeconds"`
+	Description      string `json:"description,omitempty" yaml:"description"`
+	Instructions     string `json:"instructions,omitempty" yaml:"-"`
 }
 
 // CreateLabRequest is the payload for POST /api/v1/labs.
@@ -49,26 +52,25 @@ type Options struct {
 const CapacityFullMessage = "Hết chỗ, thử lại sau"
 
 func loadScenarios() []Scenario {
-	raw, err := scenarios.FS.ReadFile("k8s-crashloop-debug/scenario.yaml")
-	if err != nil {
-		return []Scenario{
-			{
-				ID:         "k8s-crashloop-debug",
-				Title:      "Debug a CrashLoopBackOff Pod",
-				Difficulty: "beginner",
-				TTLSeconds: 7200,
-				Runtime:    "vcluster",
-			},
+	result := make([]Scenario, 0, len(scenarios.ListIDs))
+	for _, id := range scenarios.ListIDs {
+		raw, err := scenarios.FS.ReadFile(id + "/scenario.yaml")
+		if err != nil {
+			continue
 		}
+		var sc Scenario
+		if err := yaml.Unmarshal(raw, &sc); err != nil {
+			continue
+		}
+		if sc.Nodes <= 0 {
+			sc.Nodes = 1
+		}
+		if md, err := scenarios.FS.ReadFile(id + "/instructions.md"); err == nil {
+			sc.Instructions = string(md)
+		}
+		result = append(result, sc)
 	}
-	var sc Scenario
-	if err := yaml.Unmarshal(raw, &sc); err != nil {
-		return nil
-	}
-	if md, err := scenarios.FS.ReadFile("k8s-crashloop-debug/instructions.md"); err == nil {
-		sc.Instructions = string(md)
-	}
-	return []Scenario{sc}
+	return result
 }
 
 // NewMux wires all HTTP routes for glab-api (preserving backward compatibility).
@@ -90,8 +92,33 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status":  "ok",
-			"service": "glab-api",
+			"service": "api",
 		})
+	})
+
+	scenarioByID := make(map[string]Scenario, len(catalog))
+	catalogSummary := make([]Scenario, 0, len(catalog))
+	for _, s := range catalog {
+		scenarioByID[s.ID] = s
+		summary := s
+		summary.Instructions = ""
+		catalogSummary = append(catalogSummary, summary)
+	}
+
+	// Public catalog endpoints so visitors can browse labs before signing in.
+	mux.HandleFunc("GET /api/v1/scenarios", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"scenarios": catalogSummary,
+		})
+	})
+	mux.HandleFunc("GET /api/v1/scenarios/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		sc, ok := scenarioByID[id]
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "scenario not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, sc)
 	})
 
 	mux.Handle("GET /api/v1/labs", authMW(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -163,7 +190,7 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 			logger.Error("create lab session failed", "scenarioId", req.ScenarioID, "user", sub, "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{
 				"error":   "create_failed",
-				"message": err.Error(),
+				"message": "failed to create lab session",
 			})
 			return
 		}
@@ -183,7 +210,7 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
 				return
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "get_failed", "message": err.Error()})
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "get_failed", "message": "failed to load lab session"})
 			return
 		}
 		if !ownsSession(r, sess) {
@@ -208,7 +235,8 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
 				return
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete_failed", "message": err.Error()})
+			logger.Error("delete lab failed", "sessionId", id, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete_failed", "message": "failed to end lab session"})
 			return
 		}
 		logger.Info("lab session deleted", "sessionId", id)
@@ -234,7 +262,8 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
 				return
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "check_failed", "message": err.Error()})
+			logger.Error("check lab failed", "sessionId", id, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "check_failed", "message": "failed to check lab solution"})
 			return
 		}
 		writeJSON(w, http.StatusOK, res)

@@ -114,7 +114,8 @@ func handleTerminalWS(logger *slog.Logger, store k8s.SessionStore) http.HandlerF
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
 				return
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error", "message": err.Error()})
+			logger.Error("terminal lookup failed", "sessionId", sessionID, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error", "message": "failed to attach terminal"})
 			return
 		}
 		if !ownsSession(r, sess) {
