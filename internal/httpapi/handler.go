@@ -2,20 +2,30 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
 	"time"
 
+	"sigs.k8s.io/yaml"
+
 	"github.com/hungtran84/glab-api/internal/auth"
+	"github.com/hungtran84/glab-api/internal/k8s"
+	"github.com/hungtran84/glab-api/scenarios"
 )
 
 // Scenario describes a lab exercise available in the catalog.
 type Scenario struct {
-	ID         string `json:"id"`
-	Title      string `json:"title"`
-	Difficulty string `json:"difficulty"`
-	TTLSeconds int    `json:"ttlSeconds"`
-	Runtime    string `json:"runtime"`
+	ID           string `json:"id" yaml:"id"`
+	Title        string `json:"title" yaml:"title"`
+	Difficulty   string `json:"difficulty" yaml:"difficulty"`
+	TTLSeconds   int    `json:"ttlSeconds" yaml:"ttlSeconds"`
+	Runtime      string `json:"runtime" yaml:"runtime"`
+	Description  string `json:"description,omitempty" yaml:"description"`
+	Instructions string `json:"instructions,omitempty" yaml:"-"`
 }
 
 // CreateLabRequest is the payload for POST /api/v1/labs.
@@ -23,35 +33,48 @@ type CreateLabRequest struct {
 	ScenarioID string `json:"scenarioId"`
 }
 
-// LabSessionStub is the placeholder response until the LabSession CRD operator is wired.
-type LabSessionStub struct {
-	SessionID  string    `json:"sessionId"`
-	ScenarioID string    `json:"scenarioId"`
-	User       string    `json:"user"`
-	Status     string    `json:"status"`
-	TTLSeconds int       `json:"ttlSeconds"`
-	CreatedAt  time.Time `json:"createdAt"`
+// Options configures optional runtime dependencies for NewMux.
+type Options struct {
+	Store          k8s.SessionStore
+	WebUpstreamURL string
 }
 
-var defaultScenarios = []Scenario{
-	{
-		ID:         "k8s-crashloop-debug",
-		Title:      "Debug a CrashLoopBackOff Pod",
-		Difficulty: "beginner",
-		TTLSeconds: 7200,
-		Runtime:    "vcluster",
-	},
-	{
-		ID:         "k8s-netpol-isolate",
-		Title:      "Restrict Pod Egress with NetworkPolicy",
-		Difficulty: "intermediate",
-		TTLSeconds: 7200,
-		Runtime:    "vcluster",
-	},
+func loadScenarios() []Scenario {
+	raw, err := scenarios.FS.ReadFile("k8s-crashloop-debug/scenario.yaml")
+	if err != nil {
+		return []Scenario{
+			{
+				ID:         "k8s-crashloop-debug",
+				Title:      "Debug a CrashLoopBackOff Pod",
+				Difficulty: "beginner",
+				TTLSeconds: 7200,
+				Runtime:    "vcluster",
+			},
+		}
+	}
+	var sc Scenario
+	if err := yaml.Unmarshal(raw, &sc); err != nil {
+		return nil
+	}
+	if md, err := scenarios.FS.ReadFile("k8s-crashloop-debug/instructions.md"); err == nil {
+		sc.Instructions = string(md)
+	}
+	return []Scenario{sc}
 }
 
-// NewMux wires all HTTP routes for glab-api.
-func NewMux(logger *slog.Logger, authCfg auth.Config) http.Handler {
+// NewMux wires all HTTP routes for glab-api (preserving backward compatibility).
+func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Handler {
+	var opt Options
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+
+	catalog := loadScenarios()
+	validScenarios := make(map[string]bool, len(catalog))
+	for _, s := range catalog {
+		validScenarios[s.ID] = true
+	}
+
 	mux := http.NewServeMux()
 	authMW := auth.Middleware(authCfg)
 
@@ -64,7 +87,7 @@ func NewMux(logger *slog.Logger, authCfg auth.Config) http.Handler {
 
 	mux.HandleFunc("GET /api/v1/labs", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"scenarios": defaultScenarios,
+			"scenarios": catalog,
 		})
 	})
 
@@ -77,24 +100,137 @@ func NewMux(logger *slog.Logger, authCfg auth.Config) http.Handler {
 			})
 			return
 		}
+		if !validScenarios[req.ScenarioID] {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error":   "invalid_scenario",
+				"message": "unsupported scenarioId: " + req.ScenarioID,
+			})
+			return
+		}
 
 		sub, _ := auth.SubjectFromContext(r.Context())
-		logger.Info("lab session requested (stub)",
-			"scenarioId", req.ScenarioID,
-			"user", sub,
-		)
+		if sub == "" {
+			sub = "dev-user"
+		}
 
-		writeJSON(w, http.StatusAccepted, LabSessionStub{
-			SessionID:  "lab-stub-001",
-			ScenarioID: req.ScenarioID,
-			User:       sub,
-			Status:     "Provisioning",
-			TTLSeconds: 7200,
-			CreatedAt:  time.Now().UTC(),
+		if opt.Store == nil {
+			logger.Info("lab session requested (stub mode)", "scenarioId", req.ScenarioID, "user", sub)
+			writeJSON(w, http.StatusAccepted, k8s.Session{
+				SessionID:  "lab-stub-001",
+				ScenarioID: req.ScenarioID,
+				User:       sub,
+				Status:     "Provisioning",
+				TTLSeconds: 7200,
+				CreatedAt:  time.Now().UTC(),
+			})
+			return
+		}
+
+		sess, err := opt.Store.Create(r.Context(), sub, req.ScenarioID)
+		if err != nil {
+			logger.Error("create lab session failed", "scenarioId", req.ScenarioID, "user", sub, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{
+				"error":   "create_failed",
+				"message": err.Error(),
+			})
+			return
+		}
+		logger.Info("lab session created", "sessionId", sess.SessionID, "scenarioId", sess.ScenarioID, "user", sub)
+		writeJSON(w, http.StatusAccepted, sess)
+	})
+
+	getHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if opt.Store == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "store unavailable"})
+			return
+		}
+		sess, err := opt.Store.Get(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, k8s.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "get_failed", "message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, sess)
+	})
+
+	deleteHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if opt.Store == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "store unavailable"})
+			return
+		}
+		if err := opt.Store.Delete(r.Context(), id); err != nil {
+			if errors.Is(err, k8s.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete_failed", "message": err.Error()})
+			return
+		}
+		logger.Info("lab session deleted", "sessionId", id)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"deleted":   true,
+			"sessionId": id,
 		})
 	})
 
+	checkHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if opt.Store == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "store unavailable"})
+			return
+		}
+		res, err := opt.Store.CheckScenario(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, k8s.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "check_failed", "message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
 	mux.Handle("POST /api/v1/labs", authMW(createHandler))
+	mux.Handle("GET /api/v1/labs/{id}", authMW(getHandler))
+	mux.Handle("DELETE /api/v1/labs/{id}", authMW(deleteHandler))
+	mux.Handle("POST /api/v1/labs/{id}/check", authMW(checkHandler))
+
+	// WebSocket terminal endpoints (same origin as FE and API).
+	wsHandler := handleTerminalWS(logger, opt.Store)
+	mux.Handle("GET /ws/labs/{id}", authMW(wsHandler))
+	mux.Handle("GET /ws", authMW(wsHandler))
+
+	// Optional reverse proxy for FE routes so a single tunnel origin serves /, /api/v1/*, and /ws/*.
+	if opt.WebUpstreamURL != "" {
+		if target, err := url.Parse(opt.WebUpstreamURL); err == nil {
+			proxy := httputil.NewSingleHostReverseProxy(target)
+			origDirector := proxy.Director
+			proxy.Director = func(req *http.Request) {
+				origHost := req.Host
+				origProto := req.Header.Get("X-Forwarded-Proto")
+				if origProto == "" {
+					if req.TLS != nil {
+						origProto = "https"
+					} else {
+						origProto = "http"
+					}
+				}
+				origDirector(req)
+				req.Host = target.Host
+				if origHost != "" && req.Header.Get("X-Forwarded-Host") == "" {
+					req.Header.Set("X-Forwarded-Host", origHost)
+				}
+				req.Header.Set("X-Forwarded-Proto", origProto)
+			}
+			mux.Handle("/", proxy)
+		}
+	}
 
 	return loggingMiddleware(logger, mux)
 }
@@ -103,11 +239,13 @@ func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		next.ServeHTTP(w, r)
-		logger.Info("http request",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"duration_ms", time.Since(start).Milliseconds(),
-		)
+		if !strings.HasPrefix(r.URL.Path, "/_next/") {
+			logger.Info("http request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"duration_ms", time.Since(start).Milliseconds(),
+			)
+		}
 	})
 }
 

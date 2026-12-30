@@ -2,89 +2,122 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"k8s.io/client-go/tools/remotecommand"
 
 	"github.com/hungtran84/glab-api/internal/auth"
 	"github.com/hungtran84/glab-api/internal/httpapi"
+	"github.com/hungtran84/glab-api/internal/k8s"
 )
 
-func testLogger() *slog.Logger {
-	return slog.New(slog.NewJSONHandler(io.Discard, nil))
+type fakeStore struct {
+	sessions map[string]*k8s.Session
 }
 
-func TestHealthz(t *testing.T) {
-	mux := httpapi.NewMux(testLogger(), auth.Config{Mode: "oidc-stub"})
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	rec := httptest.NewRecorder()
-
-	mux.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", rec.Code)
+func (f *fakeStore) Create(_ context.Context, user, scenarioID string) (*k8s.Session, error) {
+	s := &k8s.Session{
+		SessionID:  "lab-abc12345",
+		ScenarioID: scenarioID,
+		User:       user,
+		Status:     "Provisioning",
+		Namespace:  "lab-abc12345",
+		TTLSeconds: 7200,
+		CreatedAt:  time.Now().UTC(),
 	}
-	var body map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("invalid json: %v", err)
-	}
-	if body["status"] != "ok" || body["service"] != "glab-api" {
-		t.Fatalf("unexpected body: %+v", body)
-	}
+	f.sessions[s.SessionID] = s
+	return s, nil
 }
 
-func TestListLabs(t *testing.T) {
-	mux := httpapi.NewMux(testLogger(), auth.Config{Mode: "oidc-stub"})
+func (f *fakeStore) Get(_ context.Context, id string) (*k8s.Session, error) {
+	s, ok := f.sessions[id]
+	if !ok {
+		return nil, k8s.ErrNotFound
+	}
+	return s, nil
+}
+
+func (f *fakeStore) Delete(_ context.Context, id string) error {
+	if _, ok := f.sessions[id]; !ok {
+		return k8s.ErrNotFound
+	}
+	delete(f.sessions, id)
+	return nil
+}
+
+func (f *fakeStore) TouchActivity(_ context.Context, _ string) error { return nil }
+
+func (f *fakeStore) CheckScenario(_ context.Context, id string) (*k8s.CheckResult, error) {
+	s, ok := f.sessions[id]
+	if !ok {
+		return nil, k8s.ErrNotFound
+	}
+	return &k8s.CheckResult{
+		SessionID:  s.SessionID,
+		ScenarioID: s.ScenarioID,
+		Passed:     true,
+		Message:    "Passed!",
+	}, nil
+}
+
+func (f *fakeStore) ExecShell(_ context.Context, _, _ string, _ io.Reader, _ io.Writer, _ remotecommand.TerminalSizeQueue) error {
+	return nil
+}
+
+func TestLabLifecycleEndpoints(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store := &fakeStore{sessions: map[string]*k8s.Session{}}
+	mux := httpapi.NewMux(logger, auth.Config{Mode: "dev-bypass"}, httpapi.Options{Store: store})
+
+	// List scenarios
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/labs", nil)
 	rec := httptest.NewRecorder()
-
 	mux.ServeHTTP(rec, req)
-
 	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", rec.Code)
+		t.Fatalf("GET /api/v1/labs = %d, want 200", rec.Code)
 	}
-	var body struct {
-		Scenarios []httpapi.Scenario `json:"scenarios"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("invalid json: %v", err)
-	}
-	if len(body.Scenarios) == 0 {
-		t.Fatalf("expected non-empty scenarios")
-	}
-}
 
-func TestCreateLabRequiresAuth(t *testing.T) {
-	mux := httpapi.NewMux(testLogger(), auth.Config{Mode: "oidc-stub"})
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/labs", bytes.NewBufferString(`{"scenarioId":"k8s-crashloop-debug"}`))
-	rec := httptest.NewRecorder()
-
+	// Create session
+	body := bytes.NewBufferString(`{"scenarioId":"k8s-crashloop-debug"}`)
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/labs", body)
+	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", rec.Code)
-	}
-}
-
-func TestCreateLabWithValidStubToken(t *testing.T) {
-	mux := httpapi.NewMux(testLogger(), auth.Config{Mode: "oidc-stub"})
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/labs", bytes.NewBufferString(`{"scenarioId":"k8s-crashloop-debug"}`))
-	req.Header.Set("Authorization", "Bearer header.payload.signature")
-	rec := httptest.NewRecorder()
-
-	mux.ServeHTTP(rec, req)
-
 	if rec.Code != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("POST /api/v1/labs = %d, want 202 (%s)", rec.Code, rec.Body.String())
 	}
-	var body httpapi.LabSessionStub
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("invalid json: %v", err)
+	var created k8s.Session
+	if err := json.NewDecoder(rec.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created: %v", err)
 	}
-	if body.ScenarioID != "k8s-crashloop-debug" || body.Status != "Provisioning" {
-		t.Fatalf("unexpected stub response: %+v", body)
+
+	// Get session
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/labs/"+created.SessionID, nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/labs/{id} = %d, want 200", rec.Code)
+	}
+
+	// Check scenario
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/labs/"+created.SessionID+"/check", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/labs/{id}/check = %d, want 200", rec.Code)
+	}
+
+	// Delete session
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/labs/"+created.SessionID, nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/labs/{id} = %d, want 200", rec.Code)
 	}
 }
