@@ -130,6 +130,9 @@ func randomID() string {
 }
 
 func (s *ClusterStore) Create(ctx context.Context, user, scenarioID string) (*Session, error) {
+	ctx, span := telemetry.Tracer().Start(ctx, "k8s.labsession.create")
+	span.SetAttributes(attribute.String("scenario_id", scenarioID), attribute.String("user_id", telemetry.SafeUserID(user)))
+	defer span.End()
 	id := randomID()
 	obj := &unstructured.Unstructured{
 		Object: map[string]any{
@@ -156,6 +159,9 @@ func (s *ClusterStore) Create(ctx context.Context, user, scenarioID string) (*Se
 }
 
 func (s *ClusterStore) Get(ctx context.Context, id string) (*Session, error) {
+	ctx, span := telemetry.Tracer().Start(ctx, "k8s.labsession.get")
+	span.SetAttributes(attribute.String("labsession", id))
+	defer span.End()
 	obj, err := s.dynamic.Resource(labSessionGVR).Namespace(s.namespace).Get(ctx, id, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
