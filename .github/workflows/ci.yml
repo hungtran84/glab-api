@@ -34,7 +34,7 @@ jobs:
       # Multi-arch: the Go builder stage runs natively and cross-compiles
       # for each TARGETARCH, so no QEMU emulation is used.
       - name: Build and push multi-arch image (main)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
