@@ -14,7 +14,10 @@ import (
 
 type contextKey string
 
-const subjectKey contextKey = "auth_subject"
+const (
+	subjectKey  contextKey = "auth_subject"
+	identityKey contextKey = "auth_identity"
+)
 
 // IdentityCookie is the HttpOnly cookie set by glab-web (Next.js middleware)
 // after a successful Auth.js sign-in. It carries an HS256 JWT signed with the
@@ -26,6 +29,15 @@ const (
 	expectedAudience = "glab-api"
 	clockSkew        = 60 * time.Second
 )
+
+// Identity carries the verified claims of a signed-in user.
+type Identity struct {
+	Email     string
+	Name      string
+	Provider  string
+	AvatarURL string
+	Sub       string
+}
 
 // Config controls authentication.
 type Config struct {
@@ -43,13 +55,27 @@ func SubjectFromContext(ctx context.Context) (string, bool) {
 	return sub, ok && sub != ""
 }
 
+// IdentityFromContext extracts the authenticated Identity set by Middleware.
+func IdentityFromContext(ctx context.Context) (Identity, bool) {
+	if id, ok := ctx.Value(identityKey).(Identity); ok && id.Email != "" {
+		return id, true
+	}
+	if sub, ok := SubjectFromContext(ctx); ok {
+		return Identity{Email: sub}, true
+	}
+	return Identity{}, false
+}
+
 type identityClaims struct {
-	Iss   string          `json:"iss"`
-	Aud   json.RawMessage `json:"aud"`
-	Sub   string          `json:"sub"`
-	Email string          `json:"email"`
-	Exp   int64           `json:"exp"`
-	Nbf   int64           `json:"nbf"`
+	Iss      string          `json:"iss"`
+	Aud      json.RawMessage `json:"aud"`
+	Sub      string          `json:"sub"`
+	Email    string          `json:"email"`
+	Name     string          `json:"name"`
+	Provider string          `json:"provider"`
+	Image    string          `json:"image"`
+	Exp      int64           `json:"exp"`
+	Nbf      int64           `json:"nbf"`
 }
 
 func audienceMatches(raw json.RawMessage) bool {
@@ -71,56 +97,78 @@ func audienceMatches(raw json.RawMessage) bool {
 	return false
 }
 
-// VerifyIdentityToken validates an HS256 JWT issued by glab-web and returns the user email.
-func VerifyIdentityToken(token, secret string, now time.Time) (string, error) {
+// VerifyIdentity validates an HS256 JWT issued by glab-web and returns the user Identity.
+func VerifyIdentity(token, secret string, now time.Time) (Identity, error) {
 	if secret == "" {
-		return "", errors.New("auth secret not configured")
+		return Identity{}, errors.New("auth secret not configured")
 	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return "", errors.New("malformed token")
+		return Identity{}, errors.New("malformed token")
 	}
 	headerJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", errors.New("malformed header")
+		return Identity{}, errors.New("malformed header")
 	}
 	var hdr struct {
 		Alg string `json:"alg"`
 	}
 	if err := json.Unmarshal(headerJSON, &hdr); err != nil || hdr.Alg != "HS256" {
-		return "", errors.New("unsupported alg")
+		return Identity{}, errors.New("unsupported alg")
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		return "", errors.New("malformed signature")
-	}
+
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(parts[0] + "." + parts[1]))
-	if !hmac.Equal(sig, mac.Sum(nil)) {
-		return "", errors.New("bad signature")
+	expectedSig := mac.Sum(nil)
+	gotSig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || !hmac.Equal(gotSig, expectedSig) {
+		return Identity{}, errors.New("invalid signature")
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+
+	payloadJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", errors.New("malformed payload")
+		return Identity{}, errors.New("malformed payload")
 	}
 	var c identityClaims
-	if err := json.Unmarshal(payload, &c); err != nil {
-		return "", errors.New("malformed claims")
+	if err := json.Unmarshal(payloadJSON, &c); err != nil {
+		return Identity{}, errors.New("invalid claims")
 	}
-	if c.Iss != expectedIssuer || !audienceMatches(c.Aud) {
-		return "", errors.New("wrong issuer or audience")
+	if c.Iss != expectedIssuer {
+		return Identity{}, errors.New("invalid issuer")
 	}
-	if c.Exp == 0 || now.After(time.Unix(c.Exp, 0).Add(clockSkew)) {
-		return "", errors.New("token expired")
+	if !audienceMatches(c.Aud) {
+		return Identity{}, errors.New("invalid audience")
+	}
+	if c.Exp == 0 || now.Add(-clockSkew).After(time.Unix(c.Exp, 0)) {
+		return Identity{}, errors.New("token expired")
 	}
 	if c.Nbf != 0 && now.Add(clockSkew).Before(time.Unix(c.Nbf, 0)) {
-		return "", errors.New("token not yet valid")
+		return Identity{}, errors.New("token not yet valid")
 	}
 	email := strings.ToLower(strings.TrimSpace(c.Email))
 	if email == "" {
-		return "", errors.New("missing email")
+		return Identity{}, errors.New("missing email")
 	}
-	return email, nil
+	provider := strings.ToLower(strings.TrimSpace(c.Provider))
+	if provider == "" {
+		provider = "google"
+	}
+	return Identity{
+		Email:     email,
+		Name:      strings.TrimSpace(c.Name),
+		Provider:  provider,
+		AvatarURL: strings.TrimSpace(c.Image),
+		Sub:       strings.TrimSpace(c.Sub),
+	}, nil
+}
+
+// VerifyIdentityToken validates an HS256 JWT issued by glab-web and returns the user email.
+func VerifyIdentityToken(token, secret string, now time.Time) (string, error) {
+	id, err := VerifyIdentity(token, secret, now)
+	if err != nil {
+		return "", err
+	}
+	return id.Email, nil
 }
 
 func tokenFromRequest(r *http.Request) string {
@@ -139,7 +187,9 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if cfg.Mode == "dev-bypass" {
-				ctx := context.WithValue(r.Context(), subjectKey, "dev-user")
+				id := Identity{Email: "dev-user", Name: "Dev User", Provider: "dev", Sub: "dev-user"}
+				ctx := context.WithValue(r.Context(), subjectKey, id.Email)
+				ctx = context.WithValue(ctx, identityKey, id)
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
@@ -149,12 +199,13 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 				writeUnauthorized(w, "sign-in required")
 				return
 			}
-			email, err := VerifyIdentityToken(token, cfg.Secret, time.Now())
+			id, err := VerifyIdentity(token, cfg.Secret, time.Now())
 			if err != nil {
 				writeUnauthorized(w, "invalid or expired session")
 				return
 			}
-			ctx := context.WithValue(r.Context(), subjectKey, email)
+			ctx := context.WithValue(r.Context(), subjectKey, id.Email)
+			ctx = context.WithValue(ctx, identityKey, id)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

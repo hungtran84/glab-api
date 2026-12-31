@@ -6,6 +6,7 @@ difficulty: intermediate
 estimatedMinutes: 15
 nodes: 2
 ttlSeconds: 7200
+cost: 12
 description: |
   In this 2-node cluster, worker node01 carries a GPU taint and ml-worker in namespace scheduling is stuck Pending. Label node01 and configure tolerations so ml-worker runs on node01.
 nodeConfigs:

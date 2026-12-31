@@ -6,6 +6,7 @@ difficulty: intermediate
 estimatedMinutes: 15
 nodes: 1
 ttlSeconds: 7200
+cost: 10
 description: |
   Namespace payments currently allows unrestricted ingress to the database pod. Apply a default-deny ingress policy and explicitly permit only frontend pods to reach db on TCP port 5432.
 nodeConfigs:

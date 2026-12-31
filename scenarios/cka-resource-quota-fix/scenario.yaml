@@ -6,6 +6,7 @@ difficulty: intermediate
 estimatedMinutes: 12
 nodes: 1
 ttlSeconds: 7200
+cost: 10
 description: |
   Deployment ledger in namespace finance has 0 pods created because its resource requests exceed finance-quota. Right-size the Deployment without deleting the ResourceQuota.
 nodeConfigs:

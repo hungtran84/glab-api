@@ -6,6 +6,7 @@ difficulty: beginner
 estimatedMinutes: 10
 nodes: 1
 ttlSeconds: 7200
+cost: 10
 description: |
   A web-app Deployment in the default namespace is stuck in CrashLoopBackOff. Inspect the pod logs, find the misconfigured environment variable, and fix the Deployment so the pod stays Running and Ready.
 nodeConfigs:

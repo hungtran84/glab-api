@@ -6,6 +6,7 @@ difficulty: beginner
 estimatedMinutes: 12
 nodes: 1
 ttlSeconds: 7200
+cost: 10
 description: |
   In namespace shop, Service catalog-svc has zero endpoints and routes to the wrong targetPort. Repair its selector and port mapping so traffic reaches catalog-api on port 8080.
 nodeConfigs:

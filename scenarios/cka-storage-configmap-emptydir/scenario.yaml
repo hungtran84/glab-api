@@ -6,6 +6,7 @@ difficulty: beginner
 estimatedMinutes: 15
 nodes: 1
 ttlSeconds: 7200
+cost: 10
 description: |
   Create ConfigMap app-config in storage-lab, mount it read-only into log-processor, and add a reader sidecar sharing an emptyDir volume named shared-logs.
 nodeConfigs:

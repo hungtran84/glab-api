@@ -20,8 +20,9 @@ func TestSQLiteMigrationsIdempotent(t *testing.T) {
 			t.Fatalf("migrate sqlite run %d: %v", i, err)
 		}
 		v, err := d.SchemaVersion(ctx)
-		if err != nil || v != 1 {
-			t.Fatalf("schema version = %d, err %v, want 1", v, err)
+		want := migrations[len(migrations)-1].version
+		if err != nil || v != want {
+			t.Fatalf("schema version = %d, err %v, want %d", v, err, want)
 		}
 		if err := d.Ping(ctx); err != nil {
 			t.Fatalf("ping: %v", err)
@@ -51,7 +52,7 @@ func TestPostgresMigrationsIdempotent(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open postgres (simple=%v): %v", simple, err)
 		}
-		if _, err := d.SQL.ExecContext(ctx, "DROP TABLE IF EXISTS platform_metadata, schema_migrations"); err != nil {
+		if _, err := d.SQL.ExecContext(ctx, "DROP TABLE IF EXISTS orders, packages, lab_runs, credit_ledger, users, platform_metadata, schema_migrations"); err != nil {
 			t.Fatalf("reset: %v", err)
 		}
 		for i := 0; i < 3; i++ {
@@ -77,8 +78,8 @@ func TestPostgresMigrationsIdempotent(t *testing.T) {
 			}
 		}
 		var n int
-		if err := d.SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 1 {
-			t.Fatalf("schema_migrations rows = %d, err %v, want 1", n, err)
+		if err := d.SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != len(migrations) {
+			t.Fatalf("schema_migrations rows = %d, err %v, want %d", n, err, len(migrations))
 		}
 		if _, err := d.SQL.ExecContext(ctx, "INSERT INTO platform_metadata (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", "k", "v"); err != nil {
 			t.Fatalf("parameterized write (simple=%v): %v", simple, err)

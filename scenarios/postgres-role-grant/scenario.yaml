@@ -6,6 +6,7 @@ difficulty: beginner
 estimatedMinutes: 10
 nodes: 1
 ttlSeconds: 7200
+cost: 5
 environments:
   - name: database
     type: database

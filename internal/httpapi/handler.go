@@ -16,6 +16,7 @@ import (
 
 	"sigs.k8s.io/yaml"
 
+	"github.com/hungtran84/glab-api/internal/account"
 	"github.com/hungtran84/glab-api/internal/auth"
 	"github.com/hungtran84/glab-api/internal/k8s"
 	"github.com/hungtran84/glab-api/scenarios"
@@ -31,6 +32,7 @@ type Scenario struct {
 	EstimatedMinutes int    `json:"estimatedMinutes" yaml:"estimatedMinutes"`
 	Nodes            int    `json:"nodes" yaml:"nodes"`
 	TTLSeconds       int    `json:"ttlSeconds" yaml:"ttlSeconds"`
+	Cost             int    `json:"cost" yaml:"cost"`
 	Description      string `json:"description,omitempty" yaml:"description"`
 	Instructions     string `json:"instructions,omitempty" yaml:"-"`
 }
@@ -57,6 +59,10 @@ type Options struct {
 	DatabaseDriver string
 	// DatabasePing checks the database connection; nil when no database is configured.
 	DatabasePing func(ctx context.Context) error
+	// Account enables user profiles, credit ledger, and persistent lab history when non-nil.
+	Account *account.Store
+	// DefaultLabCost is used for scenarios without an explicit cost field (default 5).
+	DefaultLabCost int
 }
 
 // TurnstileFailedMessage is returned with HTTP 403 when bot verification fails.
@@ -65,7 +71,10 @@ const TurnstileFailedMessage = "Bot verification failed. Please reload the page 
 // CapacityFullMessage is shown by the web UI when the demo capacity is reached.
 const CapacityFullMessage = "Hết chỗ, thử lại sau"
 
-func loadScenarios() []Scenario {
+func loadScenarios(defaultCost int) []Scenario {
+	if defaultCost <= 0 {
+		defaultCost = 5
+	}
 	result := make([]Scenario, 0, len(scenarios.Active.IDs))
 	for _, id := range scenarios.Active.IDs {
 		raw, err := scenarios.ReadFile(id + "/scenario.yaml")
@@ -78,6 +87,9 @@ func loadScenarios() []Scenario {
 		}
 		if sc.Nodes <= 0 {
 			sc.Nodes = 1
+		}
+		if sc.Cost <= 0 {
+			sc.Cost = defaultCost
 		}
 		if md, err := scenarios.ReadFile(id + "/instructions.md"); err == nil {
 			sc.Instructions = string(md)
@@ -94,7 +106,11 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 		opt = opts[0]
 	}
 
-	catalog := loadScenarios()
+	defaultCost := opt.DefaultLabCost
+	if defaultCost <= 0 && opt.Account != nil {
+		defaultCost = opt.Account.DefaultLabCost()
+	}
+	catalog := loadScenarios(defaultCost)
 	validScenarios := make(map[string]bool, len(catalog))
 	for _, s := range catalog {
 		validScenarios[s.ID] = true
@@ -223,14 +239,50 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 			}
 		}
 
+		var activeRun *account.LabRun
+		if opt.Account != nil {
+			ident, _ := auth.IdentityFromContext(r.Context())
+			sc := scenarioByID[req.ScenarioID]
+			run, bal, err := opt.Account.StartLabRun(r.Context(), ident, sc.ID, sc.Cost)
+			if err != nil {
+				if errors.Is(err, account.ErrInsufficientBalance) {
+					logger.Info("lab admission rejected: insufficient coins", "user", sub, "balance", bal, "cost", sc.Cost)
+					writeJSON(w, http.StatusPaymentRequired, map[string]any{
+						"error":   "insufficient_balance",
+						"balance": bal,
+						"cost":    sc.Cost,
+						"message": "You do not have enough coins to start this lab.",
+					})
+					return
+				}
+				logger.Error("start lab run failed", "scenarioId", req.ScenarioID, "user", sub, "err", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{
+					"error":   "account_error",
+					"message": "failed to process lab credits",
+				})
+				return
+			}
+			activeRun = run
+		}
+
 		sess, err := opt.Store.Create(r.Context(), sub, req.ScenarioID)
 		if err != nil {
+			if activeRun != nil && opt.Account != nil {
+				if rerr := opt.Account.FailStartAndRefund(r.Context(), activeRun.ID); rerr != nil {
+					logger.Error("refund after create failure failed", "runId", activeRun.ID, "err", rerr)
+				}
+			}
 			logger.Error("create lab session failed", "scenarioId", req.ScenarioID, "user", sub, "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{
 				"error":   "create_failed",
 				"message": "failed to create lab session",
 			})
 			return
+		}
+		if activeRun != nil && opt.Account != nil {
+			if aerr := opt.Account.AttachSession(r.Context(), activeRun.ID, sess.SessionID); aerr != nil {
+				logger.Error("attach session to lab run failed", "runId", activeRun.ID, "sessionId", sess.SessionID, "err", aerr)
+			}
 		}
 		logger.Info("lab session created", "sessionId", sess.SessionID, "scenarioId", sess.ScenarioID, "user", sub)
 		writeJSON(w, http.StatusAccepted, sess)
@@ -255,6 +307,11 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
 			return
 		}
+		if opt.Account != nil {
+			if serr := opt.Account.SyncSessionStatus(r.Context(), sess); serr != nil {
+				logger.Warn("sync session status failed", "sessionId", sess.SessionID, "err", serr)
+			}
+		}
 		writeJSON(w, http.StatusOK, sess)
 	})
 
@@ -264,7 +321,8 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "store unavailable"})
 			return
 		}
-		if existing, err := opt.Store.Get(r.Context(), id); err != nil || !ownsSession(r, existing) {
+		existing, err := opt.Store.Get(r.Context(), id)
+		if err != nil || !ownsSession(r, existing) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "lab session not found"})
 			return
 		}
@@ -276,6 +334,13 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 			logger.Error("delete lab failed", "sessionId", id, "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete_failed", "message": "failed to end lab session"})
 			return
+		}
+		if opt.Account != nil {
+			if existing.Status == "Interrupted" || existing.Status == "Failed" {
+				_ = opt.Account.SyncSessionStatus(r.Context(), existing)
+			} else {
+				_ = opt.Account.MarkUserStop(r.Context(), id)
+			}
 		}
 		logger.Info("lab session deleted", "sessionId", id)
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -303,6 +368,9 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 			logger.Error("check lab failed", "sessionId", id, "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "check_failed", "message": "failed to check lab solution"})
 			return
+		}
+		if res.Passed && opt.Account != nil {
+			_ = opt.Account.MarkCheckPassed(r.Context(), id)
 		}
 		writeJSON(w, http.StatusOK, res)
 	})
@@ -336,6 +404,7 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 	mux.Handle("GET /api/v1/labs/{id}", authMW(getHandler))
 	mux.Handle("DELETE /api/v1/labs/{id}", authMW(deleteHandler))
 	mux.Handle("POST /api/v1/labs/{id}/check", authMW(checkHandler))
+	registerAccountRoutes(mux, authMW, opt.Account, logger)
 
 	// WebSocket terminal endpoints (same origin as FE and API).
 	wsHandler := handleTerminalWS(logger, opt.Store)

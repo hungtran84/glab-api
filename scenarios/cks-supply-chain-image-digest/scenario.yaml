@@ -6,6 +6,7 @@ difficulty: intermediate
 estimatedMinutes: 12
 nodes: 1
 ttlSeconds: 7200
+cost: 10
 description: |
   In namespace supply-chain, checkout uses the mutable :latest tag and legacy-tool uses an unapproved older image. Pin checkout to an immutable SHA256 digest and remove legacy-tool.
 nodeConfigs:

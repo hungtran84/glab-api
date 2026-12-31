@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hungtran84/glab-api/internal/account"
 	"github.com/hungtran84/glab-api/internal/auth"
 	"github.com/hungtran84/glab-api/internal/db"
 	"github.com/hungtran84/glab-api/internal/httpapi"
@@ -104,6 +105,19 @@ func main() {
 		logger.Info("connected to in-cluster Kubernetes API", "sessionNamespace", sessionNS)
 	}
 
+	accountCfg := account.ConfigFromEnv()
+	var accountStore *account.Store
+	if database != nil {
+		accountStore = account.NewStore(database, accountCfg)
+		logger.Info("account module enabled", "signupBonus", accountCfg.SignupBonus, "devSignupBonus", accountCfg.DevSignupBonus, "defaultLabCost", accountCfg.DefaultLabCost, "admins", len(accountCfg.AdminEmails))
+	}
+
+	reconcileCtx, cancelReconcile := context.WithCancel(context.Background())
+	defer cancelReconcile()
+	if accountStore != nil && store != nil {
+		accountStore.StartReconciler(reconcileCtx, store, 15*time.Second, logger)
+	}
+
 	srv := &http.Server{
 		Addr: ":" + port,
 		Handler: httpapi.NewMux(logger, auth.Config{Mode: authMode, Secret: authSecret}, httpapi.Options{
@@ -113,6 +127,8 @@ func main() {
 			MaxActiveLabsPerUser: maxActiveLabsPerUser,
 			DatabaseDriver:       dbCfg.Driver,
 			DatabasePing:         databasePing(database),
+			Account:              accountStore,
+			DefaultLabCost:       accountCfg.DefaultLabCost,
 			Turnstile: httpapi.TurnstileConfig{
 				Enabled:   turnstileEnabled,
 				Secret:    turnstileSecret,

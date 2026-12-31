@@ -6,6 +6,7 @@ difficulty: intermediate
 estimatedMinutes: 15
 nodes: 1
 ttlSeconds: 7200
+cost: 10
 description: |
   ServiceAccount ci-viewer in audit-team has wildcard Role permissions. Restrict ci-role to read-only access on pods and pod logs, and disable automountServiceAccountToken on the default ServiceAccount.
 nodeConfigs:

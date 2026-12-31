@@ -6,6 +6,7 @@ difficulty: advanced
 estimatedMinutes: 15
 nodes: 1
 ttlSeconds: 7200
+cost: 10
 description: |
   ServiceAccount dev-bot in dev-ops has been granted cluster-admin via ClusterRoleBinding dev-cluster-admin. Revoke it and replace it with a namespaced read-only pod Role.
 nodeConfigs:

@@ -6,6 +6,7 @@ difficulty: intermediate
 estimatedMinutes: 15
 nodes: 3
 ttlSeconds: 7200
+cost: 15
 description: |
   In this 3-node cluster, node01 is scheduled for maintenance. Safely cordon and drain node01 so all replicas of payments-api move onto node02.
 nodeConfigs:
