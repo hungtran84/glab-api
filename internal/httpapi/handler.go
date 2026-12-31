@@ -52,9 +52,9 @@ type Options struct {
 const CapacityFullMessage = "Hết chỗ, thử lại sau"
 
 func loadScenarios() []Scenario {
-	result := make([]Scenario, 0, len(scenarios.ListIDs))
-	for _, id := range scenarios.ListIDs {
-		raw, err := scenarios.FS.ReadFile(id + "/scenario.yaml")
+	result := make([]Scenario, 0, len(scenarios.Active.IDs))
+	for _, id := range scenarios.Active.IDs {
+		raw, err := scenarios.ReadFile(id + "/scenario.yaml")
 		if err != nil {
 			continue
 		}
@@ -65,7 +65,7 @@ func loadScenarios() []Scenario {
 		if sc.Nodes <= 0 {
 			sc.Nodes = 1
 		}
-		if md, err := scenarios.FS.ReadFile(id + "/instructions.md"); err == nil {
+		if md, err := scenarios.ReadFile(id + "/instructions.md"); err == nil {
 			sc.Instructions = string(md)
 		}
 		result = append(result, sc)

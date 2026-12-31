@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"github.com/hungtran84/glab-api/scenarios"
 	"log/slog"
 	"net/http"
 	"os"
@@ -46,6 +47,14 @@ func main() {
 	}
 
 	webUpstream := os.Getenv("WEB_UPSTREAM_URL")
+
+	src, err := scenarios.Load()
+	if err != nil {
+		logger.Error("unable to load scenarios", "error", err)
+		os.Exit(1)
+	}
+	scenarios.SetSource(src)
+	logger.Info("scenario source loaded", "type", src.Type, "count", len(src.IDs))
 
 	var store k8s.SessionStore
 	if cs, err := k8s.NewInClusterStore(sessionNS); err != nil {
