@@ -2,6 +2,8 @@ package k8s
 
 import (
 	"context"
+	"github.com/hungtran84/glab-api/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"

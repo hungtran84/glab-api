@@ -16,6 +16,7 @@ import (
 	"github.com/hungtran84/glab-api/internal/auth"
 	"github.com/hungtran84/glab-api/internal/db"
 	"github.com/hungtran84/glab-api/internal/k8s"
+	"github.com/hungtran84/glab-api/internal/telemetry"
 )
 
 // Ledger reasons.
@@ -527,7 +528,13 @@ func (s *Store) FailStartAndRefund(ctx context.Context, runID string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if cost > 0 {
+		telemetry.RecordCoinsRefunded(ctx, cost, "create_failed")
+	}
+	return nil
 }
 
 // MarkUserStop records that the user explicitly stopped a lab session (no refund).
@@ -562,13 +569,13 @@ func (s *Store) SyncSessionStatus(ctx context.Context, sess *k8s.Session) error 
 	}
 	defer tx.Rollback()
 
-	var runID, userID, curStatus string
+	var runID, userID, scenarioID, curStatus string
 	var cost int
-	var readyRaw, endedRaw any
+	var startedRaw, readyRaw, endedRaw any
 	err = tx.QueryRowContext(ctx, s.rebind(`
-		SELECT id, user_id, cost, status, ready_at, ended_at
+		SELECT id, user_id, scenario_id, cost, status, started_at, ready_at, ended_at
 		FROM lab_runs WHERE labsession_name = ?`+s.lockSuffix()), sess.SessionID).Scan(
-		&runID, &userID, &cost, &curStatus, &readyRaw, &endedRaw,
+		&runID, &userID, &scenarioID, &cost, &curStatus, &startedRaw, &readyRaw, &endedRaw,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -629,7 +636,22 @@ func (s *Store) SyncSessionStatus(ctx context.Context, sess *k8s.Session) error 
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if sess.Status == "Ready" && !alreadyEnded && !hasReady {
+		startedAt := parseTime(startedRaw)
+		if !startedAt.IsZero() {
+			telemetry.RecordLabReady(ctx, now.Sub(startedAt).Seconds(), scenarioID)
+		}
+	}
+	if (sess.Status == "Interrupted" || sess.Status == "Failed") && !alreadyEnded {
+		telemetry.RecordLabInterrupted(ctx, scenarioID)
+		if cost > 0 {
+			telemetry.RecordCoinsRefunded(ctx, cost, strings.ToLower(sess.Status))
+		}
+	}
+	return nil
 }
 
 // ReconcileOnce syncs all active lab_runs with the live Kubernetes LabSessions.
@@ -641,6 +663,14 @@ func (s *Store) ReconcileOnce(ctx context.Context, k8sStore k8s.SessionStore) er
 	if err != nil {
 		return err
 	}
+	var activeCount int64
+	for i := range sessions {
+		st := sessions[i].Status
+		if st == "" || st == "Pending" || st == "Provisioning" || st == "Ready" {
+			activeCount++
+		}
+	}
+	telemetry.SetActiveLabs(activeCount)
 	byName := make(map[string]*k8s.Session, len(sessions))
 	for i := range sessions {
 		sess := sessions[i]

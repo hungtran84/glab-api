@@ -18,12 +18,20 @@ import (
 	"github.com/hungtran84/glab-api/internal/db"
 	"github.com/hungtran84/glab-api/internal/httpapi"
 	"github.com/hungtran84/glab-api/internal/k8s"
+	"github.com/hungtran84/glab-api/internal/telemetry"
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+	stdoutHandler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
-	}))
+	})
+	telProvider, telErr := telemetry.Init(context.Background(), "glab-api", "v0.8.0")
+	logger := telemetry.NewLogger(stdoutHandler, telProvider, "glab-api")
+	if telErr != nil {
+		logger.Warn("opentelemetry init failed, continuing without telemetry", "err", telErr)
+	} else if telProvider != nil && telProvider.Enabled {
+		logger.Info("opentelemetry enabled")
+	}
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -157,6 +165,9 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		logger.Error("graceful shutdown failed", "err", err)
+	}
+	if err := telProvider.Shutdown(ctx); err != nil {
+		logger.Warn("opentelemetry shutdown failed", "err", err)
 	}
 }
 

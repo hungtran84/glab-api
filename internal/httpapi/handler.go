@@ -19,6 +19,10 @@ import (
 	"github.com/hungtran84/glab-api/internal/account"
 	"github.com/hungtran84/glab-api/internal/auth"
 	"github.com/hungtran84/glab-api/internal/k8s"
+	"github.com/hungtran84/glab-api/internal/telemetry"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"github.com/hungtran84/glab-api/scenarios"
 )
 
@@ -209,7 +213,8 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 				return
 			}
 			if full {
-				logger.Info("lab admission rejected: capacity", "user", sub, "reason", reason)
+				telemetry.RecordLabStart(r.Context(), "limit_reached", req.ScenarioID)
+				logger.InfoContext(r.Context(), "lab admission rejected: capacity", "user_id", telemetry.SafeUserID(sub), "scenario_id", req.ScenarioID, "reason", reason)
 				w.Header().Set("Retry-After", "60")
 				writeJSON(w, http.StatusTooManyRequests, map[string]string{
 					"error":   "capacity_full",
@@ -246,7 +251,8 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 			run, bal, err := opt.Account.StartLabRun(r.Context(), ident, sc.ID, sc.Cost)
 			if err != nil {
 				if errors.Is(err, account.ErrInsufficientBalance) {
-					logger.Info("lab admission rejected: insufficient coins", "user", sub, "balance", bal, "cost", sc.Cost)
+					telemetry.RecordLabStart(r.Context(), "insufficient_credits", req.ScenarioID)
+					logger.InfoContext(r.Context(), "lab admission rejected: insufficient coins", "user_id", telemetry.SafeUserID(sub), "scenario_id", req.ScenarioID, "balance", bal, "cost", sc.Cost)
 					writeJSON(w, http.StatusPaymentRequired, map[string]any{
 						"error":   "insufficient_balance",
 						"balance": bal,
@@ -255,7 +261,8 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 					})
 					return
 				}
-				logger.Error("start lab run failed", "scenarioId", req.ScenarioID, "user", sub, "err", err)
+				telemetry.RecordLabStart(r.Context(), "error", req.ScenarioID)
+				logger.ErrorContext(r.Context(), "start lab run failed", "scenario_id", req.ScenarioID, "user_id", telemetry.SafeUserID(sub), "err", err)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{
 					"error":   "account_error",
 					"message": "failed to process lab credits",
@@ -263,6 +270,7 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 				return
 			}
 			activeRun = run
+			telemetry.RecordCoinsDebited(r.Context(), sc.Cost, sc.ID)
 		}
 
 		sess, err := opt.Store.Create(r.Context(), sub, req.ScenarioID)
@@ -272,7 +280,8 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 					logger.Error("refund after create failure failed", "runId", activeRun.ID, "err", rerr)
 				}
 			}
-			logger.Error("create lab session failed", "scenarioId", req.ScenarioID, "user", sub, "err", err)
+			telemetry.RecordLabStart(r.Context(), "error", req.ScenarioID)
+			logger.ErrorContext(r.Context(), "create lab session failed", "scenario_id", req.ScenarioID, "user_id", telemetry.SafeUserID(sub), "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{
 				"error":   "create_failed",
 				"message": "failed to create lab session",
@@ -284,7 +293,27 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 				logger.Error("attach session to lab run failed", "runId", activeRun.ID, "sessionId", sess.SessionID, "err", aerr)
 			}
 		}
-		logger.Info("lab session created", "sessionId", sess.SessionID, "scenarioId", sess.ScenarioID, "user", sub)
+		runID := ""
+		uid := telemetry.SafeUserID(sub)
+		if activeRun != nil {
+			runID = activeRun.ID
+			if activeRun.UserID != "" {
+				uid = activeRun.UserID
+			}
+		}
+		trace.SpanFromContext(r.Context()).SetAttributes(
+			attribute.String("user_id", uid),
+			attribute.String("lab_run_id", runID),
+			attribute.String("labsession", sess.SessionID),
+			attribute.String("scenario_id", sess.ScenarioID),
+		)
+		telemetry.RecordLabStart(r.Context(), "ok", sess.ScenarioID)
+		logger.InfoContext(r.Context(), "lab session created",
+			"labsession", sess.SessionID,
+			"scenario_id", sess.ScenarioID,
+			"user_id", uid,
+			"lab_run_id", runID,
+		)
 		writeJSON(w, http.StatusAccepted, sess)
 	})
 
@@ -437,7 +466,7 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 		}
 	}
 
-	return loggingMiddleware(logger, mux)
+	return otelhttp.NewHandler(loggingMiddleware(logger, mux), "glab-api")
 }
 
 func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
@@ -445,7 +474,7 @@ func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 		start := time.Now()
 		next.ServeHTTP(w, r)
 		if !strings.HasPrefix(r.URL.Path, "/_next/") {
-			logger.Info("http request",
+			logger.InfoContext(r.Context(), "http request",
 				"method", r.Method,
 				"path", r.URL.Path,
 				"duration_ms", time.Since(start).Milliseconds(),
