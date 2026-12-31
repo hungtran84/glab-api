@@ -54,7 +54,7 @@ func main() {
 		os.Exit(1)
 	}
 	scenarios.SetSource(src)
-	logger.Info("scenario source loaded", "type", src.Type, "count", len(src.IDs))
+	logger.Info("scenario source loaded", "type", src.Type, "version", src.Version, "count", len(src.IDs))
 
 	var store k8s.SessionStore
 	if cs, err := k8s.NewInClusterStore(sessionNS); err != nil {

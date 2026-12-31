@@ -91,8 +91,10 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{
-			"status":  "ok",
-			"service": "api",
+			"status":          "ok",
+			"service":         "api",
+			"scenarioSource":  scenarios.Active.Type,
+			"scenarioVersion": scenarios.Active.Version,
 		})
 	})
 
