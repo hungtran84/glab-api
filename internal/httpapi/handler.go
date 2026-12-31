@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
@@ -36,6 +38,9 @@ type Scenario struct {
 // CreateLabRequest is the payload for POST /api/v1/labs.
 type CreateLabRequest struct {
 	ScenarioID string `json:"scenarioId"`
+	// TurnstileToken is the Cloudflare Turnstile token from the Start Lab flow.
+	// Required only when Turnstile is enabled.
+	TurnstileToken string `json:"turnstileToken,omitempty"`
 }
 
 // Options configures optional runtime dependencies for NewMux.
@@ -46,7 +51,12 @@ type Options struct {
 	MaxActiveLabs int
 	// MaxActiveLabsPerUser caps active LabSessions per signed-in user (0 = unlimited).
 	MaxActiveLabsPerUser int
+	// Turnstile enables bot protection on POST /api/v1/labs.
+	Turnstile TurnstileConfig
 }
+
+// TurnstileFailedMessage is returned with HTTP 403 when bot verification fails.
+const TurnstileFailedMessage = "Bot verification failed. Please reload the page and try again."
 
 // CapacityFullMessage is shown by the web UI when the demo capacity is reached.
 const CapacityFullMessage = "Hết chỗ, thử lại sau"
@@ -271,7 +281,32 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 		writeJSON(w, http.StatusOK, res)
 	})
 
-	mux.Handle("POST /api/v1/labs", authMW(createHandler))
+	var createRoute http.Handler = createHandler
+	if opt.Turnstile.Enabled {
+		verifier := newTurnstileVerifier(opt.Turnstile)
+		logger.Info("turnstile bot protection enabled for lab creation", "hostnames", opt.Turnstile.Hostnames, "action", opt.Turnstile.Action)
+		createRoute = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Read the token here and restore the body for createHandler.
+			var probe struct {
+				TurnstileToken string `json:"turnstileToken"`
+			}
+			body, err := io.ReadAll(io.LimitReader(r.Body, 16<<10))
+			if err == nil {
+				_ = json.Unmarshal(body, &probe)
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			if err := verifier.verify(r.Context(), probe.TurnstileToken, clientIP(r)); err != nil {
+				logger.Info("lab creation rejected: turnstile", "err", err)
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error":   "turnstile_failed",
+					"message": TurnstileFailedMessage,
+				})
+				return
+			}
+			createHandler(w, r)
+		})
+	}
+	mux.Handle("POST /api/v1/labs", authMW(createRoute))
 	mux.Handle("GET /api/v1/labs/{id}", authMW(getHandler))
 	mux.Handle("DELETE /api/v1/labs/{id}", authMW(deleteHandler))
 	mux.Handle("POST /api/v1/labs/{id}/check", authMW(checkHandler))

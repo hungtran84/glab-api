@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -48,6 +49,24 @@ func main() {
 
 	webUpstream := os.Getenv("WEB_UPSTREAM_URL")
 
+	turnstileEnabled := strings.EqualFold(os.Getenv("TURNSTILE_ENABLED"), "true")
+	turnstileSecret := os.Getenv("TURNSTILE_SECRET")
+	var turnstileHostnames []string
+	for _, h := range strings.Split(os.Getenv("TURNSTILE_HOSTNAMES"), ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			turnstileHostnames = append(turnstileHostnames, h)
+		}
+	}
+	turnstileAction := os.Getenv("TURNSTILE_ACTION")
+	if turnstileAction == "" {
+		turnstileAction = httpapi.TurnstileAction
+	}
+	if turnstileEnabled && (turnstileSecret == "" || len(turnstileHostnames) == 0) {
+		// Fail closed: keep Turnstile enabled so every create request is rejected
+		// until the secret and hostnames are configured.
+		logger.Error("TURNSTILE_ENABLED is true but TURNSTILE_SECRET or TURNSTILE_HOSTNAMES is missing; lab creation will be rejected")
+	}
+
 	src, err := scenarios.Load()
 	if err != nil {
 		logger.Error("unable to load scenarios", "error", err)
@@ -71,6 +90,12 @@ func main() {
 			WebUpstreamURL:       webUpstream,
 			MaxActiveLabs:        maxActiveLabs,
 			MaxActiveLabsPerUser: maxActiveLabsPerUser,
+			Turnstile: httpapi.TurnstileConfig{
+				Enabled:   turnstileEnabled,
+				Secret:    turnstileSecret,
+				Hostnames: turnstileHostnames,
+				Action:    turnstileAction,
+			},
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
