@@ -15,6 +15,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strconv"
@@ -31,17 +32,24 @@ const DriverNone = "none"
 
 // Config is read from the environment.
 type Config struct {
-	Driver         string
-	URL            string
-	SimpleProtocol bool
-	MaxOpenConns   int
-	MaxIdleConns   int
+	Driver            string
+	URL               string
+	SimpleProtocol    bool
+	MaxOpenConns      int
+	MaxIdleConns      int
+	CloudSQLInstance  string
+	CloudSQLIAMAuth   bool
+	CloudSQLPrivateIP bool
+	DBUser            string
+	DBName            string
+	DBPassword        string
 }
 
 // DB is an opened database.
 type DB struct {
 	SQL    *sql.DB
 	Driver string
+	closer io.Closer
 }
 
 // ConfigFromEnv reads DB_DRIVER, DATABASE_URL and DB_SIMPLE_PROTOCOL.
@@ -56,12 +64,20 @@ func ConfigFromEnv() (Config, error) {
 		return Config{}, fmt.Errorf("unsupported DB_DRIVER %q (want none, sqlite or postgres)", driver)
 	}
 	simple, _ := strconv.ParseBool(os.Getenv("DB_SIMPLE_PROTOCOL"))
+	iamAuth, _ := strconv.ParseBool(os.Getenv("CLOUDSQL_IAM_AUTH"))
+	privateIP, _ := strconv.ParseBool(os.Getenv("CLOUDSQL_PRIVATE_IP"))
 	return Config{
-		Driver:         driver,
-		URL:            strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		SimpleProtocol: simple,
-		MaxOpenConns:   envInt("DB_MAX_OPEN_CONNS", 10),
-		MaxIdleConns:   envInt("DB_MAX_IDLE_CONNS", 2),
+		Driver:            driver,
+		URL:               strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		SimpleProtocol:    simple,
+		MaxOpenConns:      envInt("DB_MAX_OPEN_CONNS", 10),
+		MaxIdleConns:      envInt("DB_MAX_IDLE_CONNS", 2),
+		CloudSQLInstance:  strings.TrimSpace(os.Getenv("CLOUDSQL_INSTANCE")),
+		CloudSQLIAMAuth:   iamAuth,
+		CloudSQLPrivateIP: privateIP,
+		DBUser:            strings.TrimSpace(os.Getenv("DB_USER")),
+		DBName:            strings.TrimSpace(os.Getenv("DB_NAME")),
+		DBPassword:        os.Getenv("DB_PASSWORD"),
 	}, nil
 }
 
@@ -116,6 +132,9 @@ func openSQLite(ctx context.Context, cfg Config) (*DB, error) {
 }
 
 func openPostgres(ctx context.Context, cfg Config) (*DB, error) {
+	if cfg.CloudSQLInstance != "" {
+		return openCloudSQLPostgres(ctx, cfg)
+	}
 	if cfg.URL == "" {
 		return nil, errors.New("DATABASE_URL is required when DB_DRIVER=postgres")
 	}
@@ -162,10 +181,19 @@ func redact(err error, rawURL string) error {
 
 // Close closes the pool.
 func (d *DB) Close() error {
-	if d == nil || d.SQL == nil {
+	if d == nil {
 		return nil
 	}
-	return d.SQL.Close()
+	var firstErr error
+	if d.SQL != nil {
+		firstErr = d.SQL.Close()
+	}
+	if d.closer != nil {
+		if err := d.closer.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 type migration struct {
