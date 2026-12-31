@@ -53,6 +53,10 @@ type Options struct {
 	MaxActiveLabsPerUser int
 	// Turnstile enables bot protection on POST /api/v1/labs.
 	Turnstile TurnstileConfig
+	// DatabaseDriver is reported by /healthz: none, sqlite or postgres.
+	DatabaseDriver string
+	// DatabasePing checks the database connection; nil when no database is configured.
+	DatabasePing func(ctx context.Context) error
 }
 
 // TurnstileFailedMessage is returned with HTTP 403 when bot verification fails.
@@ -99,12 +103,28 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 	mux := http.NewServeMux()
 	authMW := auth.Middleware(authCfg)
 
+	dbDriver := opt.DatabaseDriver
+	if dbDriver == "" {
+		dbDriver = "none"
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		// Liveness stays 200 even if the database is unreachable, so a database
+		// outage does not restart the API; the body reports the database state.
+		dbState := "disabled"
+		if opt.DatabasePing != nil {
+			if err := opt.DatabasePing(r.Context()); err != nil {
+				dbState = "error"
+			} else {
+				dbState = "ok"
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status":          "ok",
 			"service":         "api",
 			"scenarioSource":  scenarios.Active.Type,
 			"scenarioVersion": scenarios.Active.Version,
+			"dbDriver":        dbDriver,
+			"dbStatus":        dbState,
 		})
 	})
 

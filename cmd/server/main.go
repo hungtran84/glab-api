@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hungtran84/glab-api/internal/auth"
+	"github.com/hungtran84/glab-api/internal/db"
 	"github.com/hungtran84/glab-api/internal/httpapi"
 	"github.com/hungtran84/glab-api/internal/k8s"
 )
@@ -67,6 +68,26 @@ func main() {
 		logger.Error("TURNSTILE_ENABLED is true but TURNSTILE_SECRET or TURNSTILE_HOSTNAMES is missing; lab creation will be rejected")
 	}
 
+	dbCfg, err := db.ConfigFromEnv()
+	if err != nil {
+		logger.Error("invalid database configuration", "error", err)
+		os.Exit(1)
+	}
+	database, err := db.Open(context.Background(), dbCfg)
+	if err != nil {
+		logger.Error("unable to connect to database", "driver", dbCfg.Driver, "error", err)
+		os.Exit(1)
+	}
+	defer database.Close()
+	if database != nil {
+		if err := database.Migrate(context.Background()); err != nil {
+			logger.Error("database migration failed", "driver", database.Driver, "error", err)
+			os.Exit(1)
+		}
+		version, _ := database.SchemaVersion(context.Background())
+		logger.Info("database ready", "driver", database.Driver, "schemaVersion", version, "simpleProtocol", dbCfg.SimpleProtocol)
+	}
+
 	src, err := scenarios.Load()
 	if err != nil {
 		logger.Error("unable to load scenarios", "error", err)
@@ -90,6 +111,8 @@ func main() {
 			WebUpstreamURL:       webUpstream,
 			MaxActiveLabs:        maxActiveLabs,
 			MaxActiveLabsPerUser: maxActiveLabsPerUser,
+			DatabaseDriver:       dbCfg.Driver,
+			DatabasePing:         databasePing(database),
 			Turnstile: httpapi.TurnstileConfig{
 				Enabled:   turnstileEnabled,
 				Secret:    turnstileSecret,
@@ -131,4 +154,11 @@ func envInt(name string, def int) int {
 		return def
 	}
 	return n
+}
+
+func databasePing(d *db.DB) func(context.Context) error {
+	if d == nil {
+		return nil
+	}
+	return d.Ping
 }
