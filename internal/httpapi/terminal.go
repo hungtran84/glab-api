@@ -134,6 +134,27 @@ func handleTerminalWS(logger *slog.Logger, store k8s.SessionStore) http.HandlerF
 		if shellPod == "" {
 			shellPod = "lab-shell"
 		}
+		container := "shell"
+		command := []string{"/bin/sh"}
+		if len(sess.Environments) > 0 {
+			target := sess.Environments[0]
+			if want := r.URL.Query().Get("env"); want != "" {
+				for _, e := range sess.Environments {
+					if e.Name == want {
+						target = e
+					}
+				}
+			}
+			if target.PodName != "" {
+				shellPod = target.PodName
+			}
+			if target.Container != "" {
+				container = target.Container
+			}
+			if len(target.Command) > 0 {
+				command = target.Command
+			}
+		}
 
 		conn, err := wsUpgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -201,7 +222,7 @@ func handleTerminalWS(logger *slog.Logger, store k8s.SessionStore) http.HandlerF
 		}()
 
 		logger.Info("attaching terminal websocket", "sessionId", sessionID, "namespace", sess.Namespace, "pod", shellPod)
-		if err := store.ExecShell(ctx, sess.Namespace, shellPod, stdinReader, writer, sq); err != nil {
+		if err := store.ExecTerminal(ctx, sess.Namespace, shellPod, container, command, stdinReader, writer, sq); err != nil {
 			logger.Info("terminal exec ended", "sessionId", sessionID, "err", err)
 		}
 	}

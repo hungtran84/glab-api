@@ -46,6 +46,17 @@ type Session struct {
 	TTLSeconds   int32      `json:"ttlSeconds"`
 	CreatedAt    time.Time  `json:"createdAt"`
 	ExpiresAt    *time.Time `json:"expiresAt,omitempty"`
+	Environments []EnvironmentTarget `json:"environments,omitempty"`
+}
+
+// EnvironmentTarget is where the terminal attaches for one environment.
+type EnvironmentTarget struct {
+	Name      string   `json:"name"`
+	Type      string   `json:"type"`
+	PodName   string   `json:"podName,omitempty"`
+	Container string   `json:"container,omitempty"`
+	Command   []string `json:"command,omitempty"`
+	Ready     bool     `json:"ready,omitempty"`
 }
 
 // CheckItem describes one verification assertion for a scenario.
@@ -74,6 +85,7 @@ type SessionStore interface {
 	TouchActivity(ctx context.Context, id string) error
 	CheckScenario(ctx context.Context, id string) (*CheckResult, error)
 	ExecShell(ctx context.Context, namespace, podName string, stdin io.Reader, stdout io.Writer, sizeQueue remotecommand.TerminalSizeQueue) error
+	ExecTerminal(ctx context.Context, namespace, podName, container string, command []string, stdin io.Reader, stdout io.Writer, sizeQueue remotecommand.TerminalSizeQueue) error
 }
 
 // ClusterStore implements SessionStore using an in-cluster Kubernetes client.
@@ -194,6 +206,10 @@ func (s *ClusterStore) CheckScenario(ctx context.Context, id string) (*CheckResu
 		}, nil
 	}
 
+	if generic, meta := usesGenericChecks(sess.ScenarioID); generic {
+		return s.checkEnvironments(ctx, sess, meta)
+	}
+
 	sec, err := s.clientset.CoreV1().Secrets(sess.Namespace).Get(ctx, "vc-vcluster", metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("read cluster credentials: %w", err)
@@ -300,14 +316,26 @@ func (s *ClusterStore) ExecShell(
 	stdout io.Writer,
 	sizeQueue remotecommand.TerminalSizeQueue,
 ) error {
+	return s.ExecTerminal(ctx, namespace, podName, "shell", []string{"/bin/sh"}, stdin, stdout, sizeQueue)
+}
+
+// ExecTerminal opens an interactive exec with the given container and command.
+func (s *ClusterStore) ExecTerminal(
+	ctx context.Context,
+	namespace, podName, container string,
+	command []string,
+	stdin io.Reader,
+	stdout io.Writer,
+	sizeQueue remotecommand.TerminalSizeQueue,
+) error {
 	req := s.clientset.CoreV1().RESTClient().Post().
 		Resource("pods").
 		Name(podName).
 		Namespace(namespace).
 		SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{
-			Container: "shell",
-			Command:   []string{"/bin/sh"},
+			Container: container,
+			Command:   command,
 			Stdin:     true,
 			Stdout:    true,
 			Stderr:    true,
@@ -341,6 +369,29 @@ func unstructuredToSession(obj *unstructured.Unstructured) *Session {
 	}
 	ns, _, _ := unstructured.NestedString(obj.Object, "status", "namespace")
 	shellPod, _, _ := unstructured.NestedString(obj.Object, "status", "shellPodName")
+	var envs []EnvironmentTarget
+	if raw, ok, _ := unstructured.NestedSlice(obj.Object, "status", "environments"); ok {
+		for _, item := range raw {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			t := EnvironmentTarget{}
+			t.Name, _ = m["name"].(string)
+			t.Type, _ = m["type"].(string)
+			t.PodName, _ = m["podName"].(string)
+			t.Container, _ = m["container"].(string)
+			t.Ready, _ = m["ready"].(bool)
+			if cmds, ok := m["command"].([]any); ok {
+				for _, c := range cmds {
+					if cs, ok := c.(string); ok {
+						t.Command = append(t.Command, cs)
+					}
+				}
+			}
+			envs = append(envs, t)
+		}
+	}
 	msg, _, _ := unstructured.NestedString(obj.Object, "status", "message")
 
 	var expiresAt *time.Time
@@ -361,5 +412,6 @@ func unstructuredToSession(obj *unstructured.Unstructured) *Session {
 		TTLSeconds:   int32(ttl),
 		CreatedAt:    obj.GetCreationTimestamp().Time,
 		ExpiresAt:    expiresAt,
+		Environments: envs,
 	}
 }

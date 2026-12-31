@@ -80,6 +80,10 @@ func (f *fakeStore) ExecShell(_ context.Context, _, _ string, _ io.Reader, _ io.
 	return nil
 }
 
+func (f *fakeStore) ExecTerminal(_ context.Context, _, _, _ string, _ []string, _ io.Reader, _ io.Writer, _ remotecommand.TerminalSizeQueue) error {
+	return nil
+}
+
 func TestLabLifecycleEndpoints(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	store := &fakeStore{sessions: map[string]*k8s.Session{}}
