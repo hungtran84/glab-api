@@ -217,6 +217,12 @@ func NewMux(logger *slog.Logger, authCfg auth.Config, opts ...Options) http.Hand
 			return
 		}
 
+		if opt.Store != nil {
+			if err := deleteInterruptedSessions(r.Context(), opt.Store, sub); err != nil {
+				logger.Error("cleanup of interrupted lab sessions failed", "user", sub, "err", err)
+			}
+		}
+
 		sess, err := opt.Store.Create(r.Context(), sub, req.ScenarioID)
 		if err != nil {
 			logger.Error("create lab session failed", "scenarioId", req.ScenarioID, "user", sub, "err", err)
@@ -398,6 +404,16 @@ func capacityReached(ctx context.Context, opt Options, user string) (bool, strin
 	if err != nil {
 		return false, "", err
 	}
+	// Interrupted sessions no longer run an environment. They do not use
+	// capacity, and the owner's next start removes them.
+	active := make([]k8s.Session, 0, len(sessions))
+	for _, s := range sessions {
+		if s.Status == "Interrupted" {
+			continue
+		}
+		active = append(active, s)
+	}
+	sessions = active
 	if opt.MaxActiveLabs > 0 && len(sessions) >= opt.MaxActiveLabs {
 		return true, "max_active_labs", nil
 	}
@@ -423,4 +439,21 @@ func ownsSession(r *http.Request, sess *k8s.Session) bool {
 		return false
 	}
 	return strings.EqualFold(sess.User, sub)
+}
+
+// deleteInterruptedSessions removes the user's sessions whose environment was
+// lost, so starting the lab again works immediately.
+func deleteInterruptedSessions(ctx context.Context, store k8s.SessionStore, user string) error {
+	sessions, err := store.List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, s := range sessions {
+		if s.Status == "Interrupted" && strings.EqualFold(s.User, user) {
+			if err := store.Delete(ctx, s.SessionID); err != nil && !errors.Is(err, k8s.ErrNotFound) {
+				return err
+			}
+		}
+	}
+	return nil
 }
